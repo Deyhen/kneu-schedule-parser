@@ -1,50 +1,69 @@
+import { load } from 'cheerio';
 import fetchCookie from 'fetch-cookie';
 import { EnvController } from '../controllers/EnvController';
 
 const envController = EnvController.init();
 
-const LOGIN_ENV = envController.get('USER_LOGIN');
-const PASSWORD_ENV = envController.get('USER_PASSWORD');
-
-if (!LOGIN_ENV || !PASSWORD_ENV) throw new Error('login or password is not setuped');
+const scheduleUrl = new URL('https://rozklad.kneu.edu.ua/current');
+const authOrigin = 'https://auth.kneu.edu.ua';
 
 export async function getScheduleHtml() {
+  const username = envController.get('USER_LOGIN');
+  const password = envController.get('USER_PASSWORD');
+  if (!username || !password) {
+    throw new Error('Set USER_LOGIN and USER_PASSWORD to sign in to KNEU');
+  }
+
   const fetchWithCookie = fetchCookie(fetch);
-  const data = await fetchWithCookie('https://auth.kneu.edu.ua/login', {
-    method: 'GET',
+  const loginPage = await fetchWithCookie(scheduleUrl.href);
+  if (!loginPage.ok) {
+    throw new Error(`Could not open the KNEU schedule (HTTP ${loginPage.status})`);
+  }
+
+  const loginUrl = new URL(loginPage.url);
+  if (loginUrl.origin === scheduleUrl.origin && loginUrl.pathname === scheduleUrl.pathname) {
+    return loginPage.text();
+  }
+  if (loginUrl.origin !== authOrigin || loginUrl.pathname !== '/oauth') {
+    throw new Error('The KNEU schedule redirected to an unexpected login page');
+  }
+
+  const $ = load(await loginPage.text());
+  const loginForm = $('input[name="LoginForm[password]"]').closest('form');
+  const csrfInput = loginForm
+    .find('input[type="hidden"][name="_token"], input[type="hidden"][name="csrf_token"]')
+    .first();
+  const tokenName = csrfInput.attr('name');
+  const tokenValue = csrfInput.val();
+  if (!tokenName || typeof tokenValue !== 'string' || !tokenValue.trim()) {
+    throw new Error('The KNEU login form is missing a CSRF token');
+  }
+
+  const loginAction = new URL(loginForm.attr('action') || loginPage.url, loginUrl);
+  if (loginAction.origin !== authOrigin || loginAction.pathname !== '/oauth') {
+    throw new Error('The KNEU login form has an unexpected submission URL');
+  }
+
+  const body = new URLSearchParams({
+    [tokenName]: tokenValue,
+    'LoginForm[username]': username,
+    'LoginForm[password]': password,
+    'LoginForm[rememberMe]': '1',
   });
 
-  const html = await data.text();
-
-  const csrfInput = html.match(/<input\b(?=[^>]*\bname=["']csrf_token["'])[^>]*>/i);
-
-  if (!csrfInput) {
-    throw new Error('csrf_token input not found');
+  const loginResult = await fetchWithCookie(loginAction.href, { method: 'POST', body });
+  if (!loginResult.ok) {
+    throw new Error(`KNEU login failed (HTTP ${loginResult.status})`);
   }
 
-  const valueMatch = csrfInput[0].match(/\bvalue=["']([^"']+)["']/i);
-
-  if (!valueMatch) {
-    throw new Error('csrf_token value not found');
+  const schedule = await fetchWithCookie(scheduleUrl.href);
+  if (!schedule.ok) {
+    throw new Error(`Could not fetch the KNEU schedule (HTTP ${schedule.status})`);
+  }
+  const resultUrl = new URL(schedule.url);
+  if (resultUrl.origin !== scheduleUrl.origin || resultUrl.pathname !== scheduleUrl.pathname) {
+    throw new Error('KNEU did not return the schedule after login');
   }
 
-  const csrfToken = valueMatch[1];
-  const params = {
-    csrf_token: csrfToken,
-    'LoginForm[username]': LOGIN_ENV || '',
-    'LoginForm[password]': PASSWORD_ENV || '',
-    'LoginForm[rememberMe]': '1',
-  };
-  const body = new URLSearchParams(params);
-
-  await fetchWithCookie(
-    'https://auth.kneu.edu.ua/oauth?response_type=code&client_id=1&redirect_uri=https%3A%2F%2Fkneu.edu.ua%2FoauthComplete.php&state=iframeLogin&display=iframe',
-    {
-      method: 'POST',
-      body,
-    },
-  );
-  const client = await fetchWithCookie('https://rozklad.kneu.edu.ua/current', { method: 'GET' });
-
-  return await client.text();
+  return schedule.text();
 }
